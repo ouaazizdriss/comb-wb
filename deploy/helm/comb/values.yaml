@@ -14,7 +14,14 @@ existingSecret: comb-secrets
 
 # Exact addresses/CIDR of your ingress controller (the only hop allowed to set X-Forwarded-For).
 # Too broad a range lets any pod spoof client IPs and get around the IP allowlist. Empty = trust no proxy.
+# Set this whenever an ingress sits in front of Comb. Left empty, every request appears to come from the
+# ingress pod, so the per-address limits (sign-in attempts, invite links) are shared by all users and the
+# IP allowlist sees only the ingress address.
 trustProxy: ""
+
+# CIDRs Comb may connect to (your databases, identity provider, SMTP relay, webhook targets).
+# When set, the NetworkPolicy also restricts egress to these plus DNS. Empty = egress is not restricted.
+egressTo: []
 
 # Only these pods may connect to Comb (the NetworkPolicy). Point it at your ingress controller.
 ingressFrom:
@@ -31,7 +38,7 @@ persistence:
 
 resources:
   requests: { cpu: 250m, memory: 512Mi }
-  limits: { memory: 1Gi }
+  limits: { cpu: "2", memory: 1Gi }
 
 service:
   port: 8080

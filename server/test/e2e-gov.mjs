@@ -149,6 +149,8 @@ check('not waiting on its author', !r.body.rows?.some((a) => a.id === ap), r.bod
 r = await admin2.api('GET', `/approvals/${ap}`);
 check('detail with estimate', r.status === 200 && r.body.can.approve && r.body.estimates?.[0]?.rows >= 1, r.body);
 r = await owner.api('POST', `/approvals/${ap}/dry-run`);
+check('author cannot dry-run their own request', r.status === 403, r.body);
+r = await admin2.api('POST', `/approvals/${ap}/dry-run`);
 check('dry run allowed for admin approver', r.status === 200 && r.body.dryRun?.ok && r.body.dryRun.steps[0].rows === 1 && r.body.dryRun.rolledBack, r.body.dryRun ?? r.body);
 r = await admin2.api('POST', `/approvals/${ap}/comments`, { body: 'Looks fine, approving.' });
 check('comment', r.status === 200 && r.body.comments.length === 1, r.body);

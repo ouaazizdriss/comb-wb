@@ -7,6 +7,8 @@ import { audit } from '../security/audit.ts';
 import { userOf, hasRole, requireConn, connectionLevel, levelAtLeast, type AuthUser, type ConnRow } from '../security/authz.ts';
 import { classify, SqlSyntaxError } from '../targets/classify.ts';
 import { runSql, plan } from '../targets/exec.ts';
+import { getPolicy } from '../core/settings.ts';
+import { failingExportBlockers } from './quality.ts';
 import { registerWorker, enqueue } from '../core/jobs.ts';
 import { deliver } from '../core/delivery.ts';
 import { emit, notify } from '../core/events.ts';
@@ -279,6 +281,11 @@ export async function executeJob(r: RunRequest): Promise<number | null> {
     if (writes && conn.require_approval) throw new Error(`${APPROVAL_READS_ONLY}; ${conn.name} requires approval for writes`);
     if (writes && !levelAtLeast(level, 'write')) throw new Error(`${owner.email} now has ${level} access to ${conn.name}; this job writes`);
 
+    if (sendsRows(job.kind, job.integration_id, o)) {
+      if (conn.env === 'prod' && (await getPolicy()).blockExportOnProd) throw new Error(`Exports from production are blocked by workspace policy; no rows were delivered from ${conn.name}`);
+      const blockers = await failingExportBlockers(conn.id);
+      if (blockers.length) throw new Error(`Export held back: data-quality test "${blockers[0].name}" is failing on ${conn.name}`);
+    }
     const res = await runSql({
       user: owner, conn, level, sql, source: 'job', maxRows: job.kind === 'export' ? 50_000 : 10_000,
       forceReadOnly: conn.require_approval,
@@ -362,7 +369,16 @@ function canManage(user: AuthUser, job: JobRow): boolean {
   return job.owner_id === user.id || hasRole(user, 'Admin');
 }
 
+const MAX_JOBS_PER_OWNER = 100;
+
+/** True when a run sends result rows out of Comb (a CSV attached to an integration delivery). */
+function sendsRows(kind: Kind, integrationId: string | null, o: Partial<Options>): boolean {
+  return !!integrationId && (!!o.attachCsv || kind === 'export');
+}
+
 async function validateJob(req: Parameters<typeof requireConn>[0], user: AuthUser, body: JobBody): Promise<{ conn: ConnRow; libraryVersion: number | null }> {
+  // A job runs unattended, on a schedule, and can deliver to the team's channels: not for read-only members.
+  if (!hasRole(user, 'Analyst')) throw forbidden('Scheduling jobs requires the Analyst role');
   validateCron(body.cron, body.timezone);
   if (!body.sql === !body.libraryId) throw badRequest('Give the job either SQL or a saved query');
   let libraryVersion: number | null = null;
@@ -378,6 +394,10 @@ async function validateJob(req: Parameters<typeof requireConn>[0], user: AuthUse
   if (writes && conn.require_approval) throw badRequest(`${APPROVAL_READS_ONLY}. ${conn.name} requires approval for writes; schedule a read, or run the change through an approval.`);
   // Same policy checks a real run would apply (blocked statements, read-only connections, whereless writes).
   await plan({ user, conn, level, sql, source: 'job', forceReadOnly: conn.require_approval });
+  // The export policy covers scheduled deliveries as well as the Export button.
+  if (sendsRows(body.kind, body.integrationId, body.options) && conn.env === 'prod' && (await getPolicy()).blockExportOnProd) {
+    throw forbidden(`Exports from production are blocked by workspace policy, so a job cannot deliver rows from ${conn.name}.`);
+  }
   return { conn, libraryVersion };
 }
 
@@ -464,6 +484,8 @@ export default async function jobsModule(app: FastifyInstance): Promise<void> {
     const user = userOf(req);
     const body = parse(jobBody, req.body);
     const { conn, libraryVersion } = await validateJob(req, user, body);
+    const mine = await one('select count(*)::int as n from sched_jobs where owner_id = $1', [user.id]);
+    if (mine.n >= MAX_JOBS_PER_OWNER) throw badRequest(`You already own ${mine.n} jobs, which is the limit. Delete some first.`);
     const next = body.state === 'active' ? nextRuns(body.cron, body.timezone, new Date(), 1)[0] : null;
     const row = await one(
       `insert into sched_jobs (name, kind, cron, timezone, connection_id, sql, library_id, library_version, params, integration_id, options, owner_id, state, next_run_at)

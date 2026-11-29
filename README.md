@@ -103,7 +103,7 @@ license, seat limit or feature gating.
 
 | Component | Version |
 |---|---|
-| Node.js | 24 (the production image uses `node:24-bookworm-slim`) |
+| Node.js | 24 (the production image uses `node:24-trixie-slim`) |
 | PostgreSQL for Comb's metadata | 16 recommended |
 | Target databases | PostgreSQL 13 to 17 by design; currently tested on 16 |
 | Docker + Docker Compose | For the local development database |
@@ -294,7 +294,8 @@ for everyone except Owners.
   the browser.
 - **Sessions.** httpOnly, SameSite=Strict cookies with a server-side record; every mutating request
   carries a per-session CSRF token and is origin-checked. Idle and absolute timeouts apply. Passwords use
-  argon2id, login is rate-limited, and TOTP MFA can be required by policy.
+  argon2id, sign-in is rate-limited per address and per account (repeated failures hold the account for
+  a short, growing delay), a TOTP code is accepted once, and TOTP MFA can be required by policy.
 - **SQL policy.** Every statement is parsed with the real PostgreSQL parser before it is sent:
   - read-only connections and read-level users run inside `BEGIN READ ONLY`;
   - transaction control, `SET ROLE`, unsafe `set_config()`, `COPY` to files or programs, server-file
@@ -306,7 +307,11 @@ for everyone except Owners.
   - statements run one per protocol message, with a statement timeout and a watchdog.
 - **Column masking.** Masks from the data catalog are applied on the server to every result set (query,
   grid, exports, audit row images). Masked columns are excluded from grid filtering and sorting so their
-  values can't be probed.
+  values can't be probed. In the query tab, below connection admin, a masked column can be selected
+  as it is but not used inside an expression, filter, join or sort, and any output Postgres cannot trace
+  back to a column is masked when the statement reads a masked table. Masking is a read-path control: a
+  function that returns masked data under another name, or someone with write access who copies a column
+  elsewhere, is outside what it can see.
 - **Audit trail.** Append-only (the runtime role has no UPDATE/DELETE, and a trigger refuses them) and
   hash-chained, with verification from the UI. Literal values can be redacted from history.
 - **Outbound requests.** Every outbound call (integrations, Patroni, identity provider, SMTP) goes through
@@ -331,7 +336,7 @@ cannot see inside it.
 | Health check | `GET /api/health` returns `{ ok, version }`. |
 | Logs | stdout/stderr; the last warning and error lines (secrets redacted) are also on the Deployment screen. |
 | Back up Comb itself | Back up the metadata database **and** `COMB_MASTER_KEY`. One is useless without the other. |
-| Locked out by the IP allowlist | `npm -w server run allowlist:clear` on the server (audited), or set `COMB_ALLOWLIST_LOOPBACK_BYPASS=true` temporarily. |
+| Locked out by the IP allowlist | `npm -w server run allowlist:clear` on the server (audited; inside the container, which ships without npm: `node node_modules/tsx/dist/cli.mjs server/src/tools/allowlist-clear.ts`), or set `COMB_ALLOWLIST_LOOPBACK_BYPASS=true` temporarily. |
 | Run migrations by hand | `npm -w server run migrate` (they also run on every start). |
 | Audit retention | Set `COMB_AUDIT_ARCHIVE_DIR`; events past the retention window are archived daily. Pruning the table afterwards is a deliberate DBA action as `comb_owner`. |
 

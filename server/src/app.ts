@@ -12,6 +12,13 @@ import { registerAuthGuard, authRoutes } from './security/auth.ts';
 import { coreRoutes } from './core/routes.ts';
 import { loadModules } from './modules/index.ts';
 
+/** Request URL as logged: no query string values, no invite token. */
+export function redactUrl(url: string): string {
+  const [path, query] = url.split('?', 2);
+  const safe = path.replace(/^(\/api\/team\/(?:join|invite)\/)[^/]+/, '$1[redacted]');
+  return query === undefined ? safe : safe + '?[redacted]';
+}
+
 export async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({
     trustProxy: config.COMB_TRUST_PROXY ? config.COMB_TRUST_PROXY.split(',').map((s) => s.trim()) : false,
@@ -20,6 +27,12 @@ export async function buildApp(): Promise<FastifyInstance> {
       level: config.isProd ? 'info' : 'warn',
       // Never log credentials, cookies, or request bodies (they can contain SQL with data).
       redact: ['req.headers.authorization', 'req.headers.cookie', 'req.headers["x-comb-csrf"]', 'res.headers["set-cookie"]'],
+      serializers: {
+        // Invite and SSO links carry a bearer secret in the path or query string: keep it out of the log.
+        req(req: any) {
+          return { method: req.method, url: redactUrl(String(req.url ?? '')), host: req.host, remoteAddress: req.ip, remotePort: req.socket?.remotePort };
+        },
+      },
     },
   });
 
@@ -28,6 +41,9 @@ export async function buildApp(): Promise<FastifyInstance> {
       directives: {
         defaultSrc: ["'self'"],
         scriptSrc: ["'self'"],
+        // 'unsafe-inline' is needed for styles only: React sets inline style attributes everywhere, and the
+        // dialog scroll lock (react-remove-scroll) injects a <style> element whose content changes at run
+        // time, so it cannot be pinned by hash. Scripts stay strict ('self' only, no inline, no eval).
         styleSrc: ["'self'", "'unsafe-inline'"],
         fontSrc: ["'self'", 'data:'],
         imgSrc: ["'self'", 'data:', 'blob:'],
@@ -40,6 +56,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       },
     },
     crossOriginEmbedderPolicy: false,
+    frameguard: { action: 'deny' },
     hsts: config.cookieSecure ? { maxAge: 31536000, includeSubDomains: true } : false,
     referrerPolicy: { policy: 'no-referrer' },
   });

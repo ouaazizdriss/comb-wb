@@ -47,7 +47,8 @@ interface ApprovalRow {
 async function approverInfo(user: AuthUser, conn: ConnRow): Promise<{ level: AccessLevel; approver: boolean }> {
   const level = await connectionLevel(user, conn);
   const byRole = hasRole(user, 'Admin') && (user.via !== 'token' || !!user.scopes?.includes('admin'));
-  return { level, approver: byRole || levelAtLeast(level, 'admin') };
+  // An explicit "none" on the connection wins over the workspace role: no view of its requests, no approving.
+  return { level, approver: level !== 'none' && (byRole || levelAtLeast(level, 'admin')) };
 }
 
 /**
@@ -281,6 +282,11 @@ export default async function approvalsModule(app: FastifyInstance): Promise<voi
     const { user, a, conn, approver, level } = await loadVisible(req, id);
     if (a.author_id === user.id) throw forbidden(`You authored ap-${id}; someone else has to approve it.`);
     if (!approver) throw forbidden('Only an Admin, Owner or connection admin can approve');
+    // Whoever created a service identity was handed its token, so a request it authored is in effect theirs.
+    const author = await one('select role, created_by from users where id = $1', [a.author_id]);
+    if (author?.role === 'Service' && author.created_by === user.id) {
+      throw forbidden(`ap-${id} was submitted by a service identity you created; someone else has to approve it.`);
+    }
     if (a.state !== 'pending') throw conflict(`ap-${id} is already ${a.state}`);
     const execLevel = executorLevel(level);
     const runOpts = { user, conn, level: execLevel, sql: a.sql, source: 'approval' as const, bypassApproval: true, approvalId: id, ip: req.ip };
@@ -329,6 +335,8 @@ export default async function approvalsModule(app: FastifyInstance): Promise<voi
     const { id } = parse(idParam, req.params);
     const { user, a, conn, approver, level } = await loadVisible(req, id);
     if (!approver) throw forbidden('Only an Admin, Owner or connection admin can dry-run a request');
+    // A dry run executes the statements (then rolls back), and some effects survive a rollback.
+    if (a.author_id === user.id) throw forbidden(`You authored ap-${id}; a reviewer runs the dry run.`);
     if (a.state !== 'pending') throw conflict(`ap-${id} is already ${a.state}`);
     if (conn.read_only) throw badRequest(`${conn.name} is read-only, so a dry run (which writes, then rolls back) is not possible`);
     const planned = await plan({ user, conn, level: executorLevel(level), sql: a.sql, source: 'approval', bypassApproval: true, approvalId: id }).catch((e: Error) => {

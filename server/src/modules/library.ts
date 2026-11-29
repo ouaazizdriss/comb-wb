@@ -139,7 +139,8 @@ export async function loadVisible(user: AuthUser, id: string): Promise<LibRow> {
 }
 
 function canEdit(user: AuthUser, r: LibRow): boolean {
-  return r.owner_id === user.id || r.visibility === 'shared';
+  // Others run a shared query with their own access, so editing someone else's is not for read-only members.
+  return r.owner_id === user.id || (r.visibility === 'shared' && hasRole(user, 'Analyst'));
 }
 
 function summary(r: LibRow, user: AuthUser) {

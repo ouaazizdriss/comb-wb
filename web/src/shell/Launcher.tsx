@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ConnectionSummary } from '@comb/shared';
 import { api } from '../lib/api.ts';
-import { useApp, toastError } from '../lib/store.ts';
+import { useApp, toastError, clearLocalState } from '../lib/store.ts';
 import { ago } from '../lib/format.ts';
 import { Button, EnvBadge, ReadOnlyBadge, IDC, Kbd, Loading, ErrorBox, IconButton } from '../ui/index.tsx';
 import { CombMark } from './App.tsx';
@@ -69,7 +69,7 @@ export function Launcher() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{me?.email}</span>
             <IconButton title="Theme" onClick={toggleTheme} style={{ width: 28, height: 28, border: '1px solid var(--border-subtle)' }}>◐</IconButton>
-            <IconButton title="Sign out" onClick={async () => { await api.post('/auth/logout').catch(() => {}); location.reload(); }} style={{ width: 28, height: 28, border: '1px solid var(--border-subtle)' }}>⎋</IconButton>
+            <IconButton title="Sign out" onClick={async () => { await api.post('/auth/logout').catch(() => {}); clearLocalState(); location.reload(); }} style={{ width: 28, height: 28, border: '1px solid var(--border-subtle)' }}>⎋</IconButton>
             <Button variant="primary" disabled={!isAdmin} title={isAdmin ? undefined : 'Only Admins and Owners add connections'} onClick={() => set({ connModal: { mode: 'new' } })}>
               + New connection
             </Button>

@@ -19,7 +19,7 @@ interface Envelope {
 
 function gcmEncrypt(key: Buffer, plain: Buffer, aad: string): string {
   const iv = crypto.randomBytes(12);
-  const c = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const c = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
   c.setAAD(Buffer.from(aad, 'utf8'));
   const ct = Buffer.concat([c.update(plain), c.final()]);
   return [iv, c.getAuthTag(), ct].map((b) => b.toString('base64')).join('.');
@@ -27,7 +27,9 @@ function gcmEncrypt(key: Buffer, plain: Buffer, aad: string): string {
 
 function gcmDecrypt(key: Buffer, packed: string, aad: string): Buffer {
   const [iv, tag, ct] = packed.split('.').map((s) => Buffer.from(s, 'base64'));
-  const d = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  // Node accepts GCM tags as short as 4 bytes; only the full 16-byte tag Comb writes is valid.
+  if (!iv || !tag || !ct || iv.length !== 12 || tag.length !== 16) throw new Error('malformed secret envelope');
+  const d = crypto.createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
   d.setAAD(Buffer.from(aad, 'utf8'));
   d.setAuthTag(tag);
   return Buffer.concat([d.update(ct), d.final()]);

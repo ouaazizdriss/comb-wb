@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { AccessLevel } from '@comb/shared';
 import { parse, badRequest, notFound, HttpError } from '../core/http.ts';
 import { audit } from '../security/audit.ts';
+import { redactLiterals } from '../targets/classify.ts';
 import { requireConn, levelAtLeast, type AuthUser, type ConnRow } from '../security/authz.ts';
 import { withTarget, escapeIdent, escapeLit } from '../targets/pool.ts';
 import { runSql, plan } from '../targets/exec.ts';
@@ -22,6 +23,11 @@ import { runSql, plan } from '../targets/exec.ts';
 
 const PRIVS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'] as const;
 const ATTRS = ['LOGIN', 'CREATEDB', 'CREATEROLE', 'REPLICATION', 'BYPASSRLS'] as const;
+
+/** Statement text with its literal values replaced by placeholders. */
+function safeRedact(sql: string): string {
+  try { return redactLiterals(sql); } catch { return '(statement text hidden: it could not be parsed to strip its values)'; }
+}
 
 const connParam = z.object({ connId: z.string().uuid() });
 const roleName = z.string().min(1).max(63);
@@ -185,7 +191,7 @@ export default async function rolesModule(app: FastifyInstance): Promise<void> {
       const all = await c.query(`select rolname from pg_roles order by rolname ~ '^pg_', rolname`);
       const meta = await c.query(`select current_user as me, has_table_privilege('pg_authid', 'select') as can_read_authid`);
       const pw = new Map<string, string>();
-      if (meta.rows[0].can_read_authid) {
+      if (meta.rows[0].can_read_authid && levelAtLeast(level, 'admin')) {
         // Only the kind of stored secret leaves this query, never the verifier itself.
         const a = await c.query(`select rolname, case when rolpassword is null then 'none' when rolpassword like 'SCRAM-SHA-256$%' then 'set · scram-sha-256'
                                    when rolpassword like 'md5%' then 'set · md5' else 'set' end as pw from pg_authid`);
@@ -241,14 +247,16 @@ export default async function rolesModule(app: FastifyInstance): Promise<void> {
   app.get('/roles/:connId/sessions', async (req) => {
     const { connId } = parse(connParam, req.params);
     const qs = parse(z.object({ role: roleName }), req.query);
-    const { conn, user } = await requireConn(req, connId, 'read');
+    const { conn, user, level } = await requireConn(req, connId, 'read');
+    // Statement text of other sessions carries literal values; below admin it is shown with them stripped.
+    const text = (sql: string) => (!sql || levelAtLeast(level, 'admin') ? sql : safeRedact(sql));
     return withTarget(conn, read(conn, user), async (c) => {
       const r = await c.query(`
         select pid, coalesce(state, '') as state, left(coalesce(query, ''), 300) as query, application_name,
                extract(epoch from now() - coalesce(state_change, backend_start))::int as age_s,
                pid = pg_backend_pid() as self, application_name ~ '^comb' as comb
           from pg_stat_activity where usename = $1 and backend_type = 'client backend' order by backend_start limit 200`, [qs.role]);
-      return r.rows.map((x) => ({ pid: x.pid, state: x.state, query: x.query, app: x.application_name, age: hms(Math.max(0, x.age_s ?? 0)), comb: x.self || x.comb }));
+      return r.rows.map((x) => ({ pid: x.pid, state: x.state, query: text(x.query), app: x.application_name, age: hms(Math.max(0, x.age_s ?? 0)), comb: x.self || x.comb }));
     });
   });
 

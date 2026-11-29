@@ -5,7 +5,7 @@ import { q, one } from '../db/meta.ts';
 import { config } from '../config.ts';
 import { parse, notFound, badRequest, HttpError } from '../core/http.ts';
 import { audit, verifyChain } from '../security/audit.ts';
-import { requireConn, requireRole, hasRole, type ConnRow, type AuthUser } from '../security/authz.ts';
+import { connectionLevel, requireConn, requireRole, hasRole, type ConnRow, type AuthUser } from '../security/authz.ts';
 import { withTarget, escapeIdent, escapeLit } from '../targets/pool.ts';
 import { runSql } from '../targets/exec.ts';
 import { getPolicy, hasSecretSetting } from '../core/settings.ts';
@@ -303,7 +303,10 @@ registerWorker('compliance.daily', async () => {
 // ── Residency ────────────────────────────────────────────────────────────
 
 async function residency(user: AuthUser) {
-  const conns = await q(`select name, env, host, port from connections order by env desc, name`);
+  const all = await q(`select id, name, env, host, port from connections order by env desc, name`);
+  // Only the connections the caller can open: a host name of someone else's database is not theirs to see.
+  const conns = [];
+  for (const c of all) if ((await connectionLevel(user, c)) !== 'none') conns.push(c);
   const hosts = new Map<string, string[]>();
   for (const c of conns) {
     const k = c.host;
@@ -319,7 +322,7 @@ async function residency(user: AuthUser) {
     const has = new Set(cols.map((c) => c.column_name));
     if (has.has('kind')) {
       const rows = await q(`select distinct kind${has.has('name') ? ', name' : ''} from integrations${has.has('enabled') ? ' where enabled' : ''} limit 20`).catch(() => []);
-      for (const r of rows) processors.push({ name: String(r.name ?? r.kind), purpose: `integration (${r.kind})` });
+      for (const r of rows) processors.push({ name: hasRole(user, 'Admin') ? String(r.name ?? r.kind) : String(r.kind), purpose: `integration (${r.kind})` });
     }
   }
   let publicHost = '';

@@ -80,3 +80,42 @@ describe('classifier', () => {
     expect(redactLiterals("selec 'pw123'")).not.toContain('pw123');
   });
 });
+
+describe('column use (masking guard input)', () => {
+  const one = (sql: string) => classify(sql)[0];
+  it('a plain output column is not an expression use', () => {
+    expect(one('select id, email from users').exprColumns).toEqual([]);
+    expect(one('select u.email as e from users u').exprColumns).toEqual([]);
+  });
+  it('expressions, predicates, joins and sorts are', () => {
+    expect(one('select lower(email) from users').exprColumns).toContain('email');
+    expect(one("select id from users where email like 'a%'").exprColumns).toContain('email');
+    expect(one('select id from users order by email').exprColumns).toContain('email');
+    expect(one('select 1 from users u join t on t.email = u.email').exprColumns).toContain('email');
+    expect(one('select x from (select lower(email) as x from users) s').exprColumns).toContain('email');
+    expect(one('with c as (select email from users) select upper(email) from c').exprColumns).toContain('email');
+  });
+  it('quoted mixed-case names are compared lower-case', () => {
+    expect(one('select lower("Email") from users').exprColumns).toContain('email');
+  });
+  it('writes count every reference outside RETURNING', () => {
+    expect(one('update users set name = email where id = 1').exprColumns).toEqual(expect.arrayContaining(['email', 'id']));
+    expect(one('insert into copy select email from users').exprColumns).toContain('email');
+    expect(one("update users set name = 'x' where id = 1 returning email").exprColumns).not.toContain('email');
+  });
+  it('outputSafe marks outputs that reference no column', () => {
+    expect(one('select count(*), now(), 1 from users').outputSafe).toEqual([true, true, true]);
+    expect(one('select count(*), u::text from users u').outputSafe).toEqual([true, false]);
+    expect(one('select (select max(email) from users)').outputSafe).toEqual([false]);
+    expect(one('select * from users').outputSafe).toBeNull();
+    expect(one('select 1 union select 2').outputSafe).toBeNull();
+    expect(one('explain (format json) update users set plan = plan where id = 1').outputSafe).toEqual([true]);
+  });
+});
+
+describe('opaque statements', () => {
+  it('DO and CALL need the typed confirmation', () => {
+    expect(classify("do $$ begin execute 'delete from t'; end $$")[0].destructive).toEqual({ kind: 'DO', target: 'DO' });
+    expect(classify('call purge_old(30)')[0].destructive).toEqual({ kind: 'CALL', target: 'purge_old' });
+  });
+});

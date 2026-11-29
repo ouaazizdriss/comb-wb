@@ -23,6 +23,17 @@ export interface Classified {
   noTxn: boolean;
   /** Non-null when the statement may never run through Comb. */
   blocked: string | null;
+  /**
+   * Lower-case names of columns the statement uses anywhere other than as a plain output column
+   * (inside an expression, WHERE, JOIN, ORDER BY, GROUP BY...). For statements that are not reads,
+   * every column reference outside RETURNING counts. Column masking refuses masked names here.
+   */
+  exprColumns: string[];
+  /**
+   * For a plain SELECT without `*`: per output column, true when its expression references no column
+   * at all (count(*), now(), a literal). Null when outputs cannot be mapped by position.
+   */
+  outputSafe: boolean[] | null;
 }
 
 export class SqlSyntaxError extends Error {
@@ -108,6 +119,57 @@ function rangeVars(node: unknown): string[] {
   return [...new Set(out)];
 }
 
+function columnName(ref: any): string | null {
+  const f = ref?.fields;
+  if (!Array.isArray(f) || !f.length) return null;
+  const last = f[f.length - 1];
+  return typeof last?.String?.sval === 'string' ? last.String.sval.toLowerCase() : null;
+}
+
+/** See Classified.exprColumns / outputSafe. */
+function columnUse(type: string, node: any, kind: string): { exprColumns: string[]; outputSafe: boolean[] | null } {
+  const plain = new WeakSet<object>();
+  const mark = (list: unknown) => {
+    if (!Array.isArray(list)) return;
+    for (const t of list) {
+      const ref = t?.ResTarget?.val?.ColumnRef;
+      if (ref && typeof ref === 'object') plain.add(ref);
+    }
+  };
+  const read = kind === 'read';
+  walk({ [type]: node }, (k, v) => {
+    if (k === 'returningList' || (read && k === 'targetList')) mark(v);
+    // PostgreSQL 18 parse trees wrap RETURNING in a clause node.
+    if (k === 'returningClause') mark(v?.exprs);
+  });
+  const names = new Set<string>();
+  walk({ [type]: node }, (k, v) => {
+    if (k !== 'ColumnRef' || !v || typeof v !== 'object' || plain.has(v)) return;
+    const n = columnName(v);
+    if (n) names.add(n);
+  });
+  let outputSafe: boolean[] | null = null;
+  if (type === 'SelectStmt' && Array.isArray(node?.targetList) && (!node.op || node.op === 'SETOP_NONE')) {
+    outputSafe = [];
+    for (const t of node.targetList) {
+      const val = t?.ResTarget?.val;
+      let refs = 0, star = false;
+      walk({ val }, (k, v) => {
+        if (k === 'ColumnRef') refs++;
+        if (k === 'A_Star') star = true;
+        // A sub-select can read anything.
+        if (k === 'SubLink' || k === 'SelectStmt') refs++;
+        void v;
+      });
+      if (star) { outputSafe = null; break; }
+      outputSafe.push(refs === 0);
+    }
+  }
+  // EXPLAIN returns the plan text, never row values; its predicates are still covered by exprColumns.
+  if (type === 'ExplainStmt') outputSafe = [true];
+  return { exprColumns: [...names], outputSafe };
+}
+
 function hasModifyingSubstatement(node: unknown): boolean {
   let found = false;
   walk(node, (k) => {
@@ -126,7 +188,7 @@ function words(type: string): string {
   return type.replace(/Stmt$/, '').replace(/([a-z])([A-Z])/g, '$1 $2').toUpperCase();
 }
 
-function classifyNode(type: string, n: any): Omit<Classified, 'sql' | 'start'> {
+function classifyNode(type: string, n: any): Omit<Classified, 'sql' | 'start' | 'exprColumns' | 'outputSafe'> {
   const base = { targets: rangeVars(n), destructive: null as Classified['destructive'], noTxn: false, blocked: null as string | null };
   switch (type) {
     case 'SelectStmt': {
@@ -169,8 +231,13 @@ function classifyNode(type: string, n: any): Omit<Classified, 'sql' | 'start'> {
       if (n.filename || n.is_program) return { ...base, command: 'COPY', kind: 'write', blocked: 'COPY to or from server files or programs is not allowed' };
       return { ...base, command: 'COPY', kind: n.is_from ? 'write' : 'read', blocked: 'COPY over the wire is not supported here; use Export' };
     }
-    case 'DoStmt': return { ...base, command: 'DO', kind: 'write' };
-    case 'CallStmt': return { ...base, command: 'CALL', kind: 'write' };
+    // The body of a DO block or procedure is opaque to the classifier (it can run dynamic SQL), so it is
+    // treated like a destructive statement and needs the same typed confirmation.
+    case 'DoStmt': return { ...base, command: 'DO', kind: 'write', destructive: { kind: 'DO', target: 'DO' } };
+    case 'CallStmt': {
+      const proc = funcName(n.funccall) || 'CALL';
+      return { ...base, command: 'CALL', kind: 'write', destructive: { kind: 'CALL', target: proc } };
+    }
     case 'LockStmt': return { ...base, command: 'LOCK', kind: 'write' };
     case 'RefreshMatViewStmt': return { ...base, command: 'REFRESH MATERIALIZED VIEW', kind: 'write', noTxn: !!n.concurrent };
     case 'NotifyStmt': return { ...base, command: 'NOTIFY', kind: 'write' };
@@ -237,7 +304,7 @@ export function classify(input: string): Classified[] {
     const [type, node] = Object.entries(s.stmt ?? {})[0] ?? ['Unknown', {}];
     const c = classifyNode(type, node);
     c.blocked ??= blockedFunction(node);
-    out.push({ sql, start: start + lead, ...c });
+    out.push({ sql, start: start + lead, ...c, ...columnUse(type, node, c.kind) });
   }
   return out.filter((c) => c.sql.length > 0);
 }

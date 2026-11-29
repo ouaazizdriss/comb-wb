@@ -16,11 +16,25 @@ export function checkTotp(secret: string, code: string): boolean {
   }
 }
 
-export async function verifyUserTotp(userId: string, code: string): Promise<boolean> {
+// Codes already accepted at sign-in, so one that was observed (shoulder, phishing proxy) cannot be used again
+// while it is still inside its validity window. In memory: Comb runs as one process.
+const usedCodes = new Map<string, number>();
+const CODE_LIFETIME_MS = 120_000;
+
+/** `once` (sign-in) refuses a code this user has already signed in with. */
+export async function verifyUserTotp(userId: string, code: string, opts: { once?: boolean } = {}): Promise<boolean> {
   const row = await one('select mfa_secret_enc from users where id = $1 and mfa_enabled', [userId]);
   if (!row) return false;
   const secret = decryptSecret(row.mfa_secret_enc, 'user:' + userId + ':mfa');
-  return !!secret && checkTotp(secret, code);
+  if (!secret || !checkTotp(secret, code)) return false;
+  if (opts.once) {
+    const now = Date.now();
+    for (const [k, t] of usedCodes) if (t < now) usedCodes.delete(k);
+    const key = userId + ':' + code;
+    if (usedCodes.has(key)) return false;
+    usedCodes.set(key, now + CODE_LIFETIME_MS);
+  }
+  return true;
 }
 
 export async function storeMfaSecret(userId: string, secret: string, enabled: boolean): Promise<void> {

@@ -77,7 +77,17 @@ function run(bin: string, args: string[], env: Record<string, string>, timeoutMs
 }
 
 /** libpq environment for one connection. Only what pg_dump/pg_restore need; no Comb secrets leak to children. */
+/**
+ * pg_dump and pg_restore connect straight from the Comb host. For a connection that goes through an SSH
+ * bastion, its host is only meaningful from the bastion: connecting directly would offer the stored
+ * password to whatever answers at that address on this network.
+ */
+function assertDirect(conn: ConnRow): void {
+  if (conn.ssh_host) throw badRequest(`${conn.name} is reached through an SSH tunnel; backups and restores are only available for direct connections.`);
+}
+
 async function pgEnv(conn: ConnRow): Promise<{ env: Record<string, string>; cleanup: () => Promise<void> }> {
+  assertDirect(conn);
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8', PGAPPNAME: ACTOR, PGCONNECT_TIMEOUT: '10', PGSSLMODE: conn.sslmode,
   };
@@ -94,7 +104,11 @@ async function pgEnv(conn: ConnRow): Promise<{ env: Record<string, string>; clea
   return { env, cleanup: async () => { if (tmp) await fsp.rm(tmp, { recursive: true, force: true }); } };
 }
 
-const connArgs = (conn: ConnRow, db: string) => [`--host=${conn.host}`, `--port=${conn.port}`, `--username=${conn.username}`, `--dbname=${db}`, '--no-password'];
+function connArgs(conn: ConnRow, db: string): string[] {
+  // libpq expands --dbname when it looks like a connection string, which would override host and user.
+  if (db.includes('=') || /^postgres(ql)?:\/\//i.test(db)) throw badRequest('That database name cannot be used with pg_dump');
+  return [`--host=${conn.host}`, `--port=${conn.port}`, `--username=${conn.username}`, `--dbname=${db}`, '--no-password'];
+}
 
 async function sha256File(f: string): Promise<string> {
   const h = crypto.createHash('sha256');
@@ -110,6 +124,7 @@ function stamp(d = new Date()): string {
 const safeName = (s: string) => s.toLowerCase().replace(/[^a-z0-9_]/g, '_').replace(/^_+/, '').slice(0, 40) || 'db';
 
 async function countTables(conn: ConnRow, db: string): Promise<number> {
+  assertDirect(conn);
   let client = new pg.Client({ ...clientConfig({ ...conn, dbname: db }), application_name: ACTOR });
   try {
     await client.connect();

@@ -439,7 +439,11 @@ export default async function integrationsModule(app: FastifyInstance): Promise<
     const subscriptions: Record<string, CombEventName[]> = {};
     for (const s of subs) (subscriptions[s.integration_id] ??= []).push(s.event);
     const allow = await getSetting<string[]>(ALLOWLIST_KEY, []);
-    return { integrations: await summaries(), events: [...COMB_EVENTS], subscriptions, allowPrivateHosts: canEdit ? allow : [], canEdit, emailAvailable: true };
+    // Hosts, mailbox addresses, key endings and delivery errors are for the people who manage integrations.
+    // Everyone else gets what they need to pick one for a job: its name, kind and whether it is on.
+    const list = await summaries();
+    const integrations = canEdit ? list : list.map((i) => ({ ...i, target: '', config: {}, last4: null, lastDelivery: null, delivered24h: 0, failed24h: 0 }));
+    return { integrations, events: [...COMB_EVENTS], subscriptions, allowPrivateHosts: canEdit ? allow : [], canEdit, emailAvailable: true };
   });
 
   app.post('/integrations', async (req) => {

@@ -473,6 +473,11 @@ export default async function aiModule(app: FastifyInstance): Promise<void> {
     rateLimit(user, 'preview', 60);
     const cfg = await getAiConfig();
     const p = await buildPayload(conn, user, cfg, { ...body, question: body.question?.trim() || PLACEHOLDER });
+    // A preview with samples shows table rows to the caller, so it is recorded like any other read.
+    if (p.sampleTables?.length) {
+      await audit({ actorId: user.id, actorLabel: user.email, connectionId: conn.id, connectionName: conn.name, kind: 'AI', status: 'ok', ip: req.ip,
+        detail: { action: 'preview', mode: p.mode, tables: p.sampleTables } });
+    }
     return {
       payload: p.body, estTokens: p.estTokens, budget: p.budget, mode: p.mode, totalTables: p.totalTables,
       included: p.included, omitted: p.omitted, sampleTables: p.sampleTables, version: p.version,

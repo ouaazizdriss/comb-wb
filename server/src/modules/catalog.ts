@@ -8,7 +8,7 @@ import { audit } from '../security/audit.ts';
 import type { AccessLevel } from '@comb/shared';
 import { requireConn, requireRole, hasRole, levelAtLeast, type ConnRow, type AuthUser } from '../security/authz.ts';
 import { withTarget, escapeIdent } from '../targets/pool.ts';
-import { registerResultFilter, type ResultField } from '../targets/exec.ts';
+import { registerResultFilter, registerStatementGuard, type ResultField } from '../targets/exec.ts';
 import { notify } from '../core/events.ts';
 import { registerWorker } from '../core/jobs.ts';
 
@@ -22,11 +22,19 @@ import { registerWorker } from '../core/jobs.ts';
  *  - Masking: a result filter registered at module load. Every row set that leaves the server
  *    through runSql (query tab, grid, exports, quality samples) passes through it.
  *
- * Masking limitation (also stated in the UI): Postgres attributes a result column to its source
+ * How masking holds up against expressions: Postgres attributes a result column to its source
  * (table OID + attnum) only for direct column references, including through views and
- * subqueries. An expression such as lower(email) has tableID 0. For unattributed columns we mask
- * any whose output name equals the name of a masked column on this connection, which catches
- * `select email ...` from CTEs/functions but not a renamed expression like `lower(email) as e`.
+ * subqueries. An expression such as lower(email) has tableID 0. Three rules cover that:
+ *   1. A statement guard refuses, for callers below admin, any statement that touches a relation
+ *      with masked columns and uses a masked column name inside an expression or a predicate
+ *      (WHERE, JOIN, ORDER BY, GROUP BY), so values cannot be derived or probed.
+ *   2. In such a statement every output column Postgres cannot attribute is masked, unless its
+ *      expression references no column at all (count(*), now(), literals). That covers whole-row
+ *      references such as `u::text` or `row_to_json(u)`.
+ *   3. Unattributed columns named like a masked column are masked everywhere (CTEs, functions).
+ * Still out of reach: a function that returns masked data under another name, and row-presence
+ * oracles built on a whole-row predicate. Masking is a read-path control; someone who can write to
+ * a table and create objects can copy a column elsewhere.
  */
 
 export const CLASSIFICATIONS = ['UNCLASSIFIED', 'INTERNAL', 'FINANCIAL', 'PII', 'SECRET'] as const;
@@ -41,10 +49,10 @@ const colRef = z.object({ schema: ident, table: ident, column: ident });
 // ── Masking ──────────────────────────────────────────────────────────────
 
 interface MaskRule { mode: 'partial' | 'full'; secret: boolean; name: string; key: string }
-interface MaskMap { at: number; byField: Map<string, MaskRule>; byName: Map<string, MaskRule>; secretByField: Set<string>; secretNames: Set<string> }
+interface MaskMap { at: number; byField: Map<string, MaskRule>; byName: Map<string, MaskRule>; secretByField: Set<string>; secretNames: Set<string>; /** Lower-case names of masked tables and every view built on them. */ relations: Set<string> }
 const MASK_TTL_MS = 30_000;
 const maskCache = new Map<string, MaskMap>();
-const EMPTY: MaskMap = { at: 0, byField: new Map(), byName: new Map(), secretByField: new Set(), secretNames: new Set() };
+const EMPTY: MaskMap = { at: 0, byField: new Map(), byName: new Map(), secretByField: new Set(), secretNames: new Set(), relations: new Set() };
 
 export function invalidateMasks(connId: string): void {
   maskCache.delete(connId);
@@ -71,7 +79,7 @@ async function loadMaskMap(conn: ConnRow): Promise<MaskMap> {
     maskCache.set(conn.id, m);
     return m;
   }
-  const map: MaskMap = { at: Date.now(), byField: new Map(), byName: new Map(), secretByField: new Set(), secretNames: new Set() };
+  const map: MaskMap = { at: Date.now(), byField: new Map(), byName: new Map(), secretByField: new Set(), secretNames: new Set(), relations: new Set() };
   const resolved = await withTarget(conn, { readOnly: true, actor: 'comb:masking', timeoutMs: 10_000 }, (c) => c.query(
     `with k as (select * from unnest($1::text[], $2::text[], $3::text[], $4::int[]) as k(s, t, col, idx)),
      base as (
@@ -102,8 +110,31 @@ async function loadMaskMap(conn: ConnRow): Promise<MaskMap> {
     // When two masked columns share a name, the stricter rule wins.
     if (!prev || (prev.mode === 'partial' && src.masking === 'full')) map.byName.set(n, { mode: src.masking, secret: src.classification === 'SECRET', name: src.column_name, key: `${src.schema_name}.${src.table_name}.${src.column_name}` });
   }
+  const masked = rows.filter((r) => r.masking !== 'none');
+  for (const r of masked) map.relations.add(String(r.table_name).toLowerCase());
+  if (masked.length) {
+    // Views (and views on views) that read a masked table: expressions over them are held to the same rules.
+    const deps = await withTarget(conn, { readOnly: true, actor: 'comb:masking', timeoutMs: 10_000 }, (c) => c.query(
+      `with recursive dep(oid) as (
+         select c.oid from unnest($1::text[], $2::text[]) as k(s, t)
+           join pg_namespace n on n.nspname = k.s
+           join pg_class c on c.relnamespace = n.oid and c.relname = k.t
+         union
+         select r.ev_class from dep
+           join pg_depend d on d.refobjid = dep.oid and d.classid = 'pg_rewrite'::regclass
+           join pg_rewrite r on r.oid = d.objid)
+       select distinct c.relname from dep join pg_class c on c.oid = dep.oid`,
+      [masked.map((r) => r.schema_name), masked.map((r) => r.table_name)],
+    ));
+    for (const r of deps.rows) map.relations.add(String(r.relname).toLowerCase());
+  }
   maskCache.set(conn.id, map);
   return map;
+}
+
+/** True when the statement names a masked table or a view built on one. */
+function touchesMasked(map: MaskMap, targets: string[]): boolean {
+  return targets.some((t) => map.relations.has(String(t.split('.').pop() ?? '').replace(/^"|"$/g, '').toLowerCase()));
 }
 
 /**
@@ -137,12 +168,27 @@ function ruleFor(map: MaskMap, f: ResultField): MaskRule | undefined {
   return map.byName.get(f.name.toLowerCase());
 }
 
-registerResultFilter(async ({ conn, level, fields, rows }) => {
+const OPAQUE: MaskRule = { mode: 'full', secret: false, name: '', key: '' };
+
+registerStatementGuard(async ({ conn, level, stmt }) => {
+  if (levelAtLeast(level, 'admin') || !stmt.exprColumns.length) return null;
+  const map = await loadMaskMap(conn);
+  if (!map.byName.size || !touchesMasked(map, stmt.targets)) return null;
+  const hit = stmt.exprColumns.find((n) => map.byName.has(n));
+  if (!hit) return null;
+  return `"${hit}" is a masked column: it can be selected as it is, but not used in an expression, filter, join or sort. Ask someone with admin access on ${conn.name}.`;
+});
+
+registerResultFilter(async ({ conn, level, fields, rows, stmt }) => {
   fieldsOf.set(rows, fields);
   if (levelAtLeast(level, 'admin')) return;
   const map = await loadMaskMap(conn);
   if (!map.byField.size && !map.byName.size) return;
-  const rules = fields.map((f) => ruleFor(map, f));
+  // Fail closed: in a statement that reads a masked relation, an output Postgres cannot attribute to a
+  // column is masked unless its expression provably references no column.
+  const strict = !!stmt && touchesMasked(map, stmt.targets);
+  const safe = stmt?.outputSafe && stmt.outputSafe.length === fields.length ? stmt.outputSafe : null;
+  const rules = fields.map((f, i) => ruleFor(map, f) ?? (strict && !f.tableID && !safe?.[i] ? OPAQUE : undefined));
   if (!rules.some(Boolean)) return;
   for (const row of rows) {
     for (let i = 0; i < rules.length; i++) {

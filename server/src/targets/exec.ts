@@ -60,13 +60,24 @@ export interface ResultField {
  * Result filters run on every row set before it leaves the server (query tab, grid, exports).
  * The data catalog registers one to apply column masking. Filters mutate rows in place.
  */
-export type ResultFilter = (ctx: { conn: ConnRow; level: AccessLevel; user: AuthUser; fields: ResultField[]; rows: unknown[][] }) => Promise<void>;
+export type ResultFilter = (ctx: { conn: ConnRow; level: AccessLevel; user: AuthUser; fields: ResultField[]; rows: unknown[][]; stmt?: Classified }) => Promise<void>;
 const resultFilters: ResultFilter[] = [];
 export function registerResultFilter(f: ResultFilter): void {
   resultFilters.push(f);
 }
 export async function applyResultFilters(ctx: Parameters<ResultFilter>[0]): Promise<void> {
   for (const f of resultFilters) await f(ctx);
+}
+
+/**
+ * Statement guards run in plan(), before anything is sent to the target. A guard returns a reason to
+ * refuse the statement, or null. The data catalog registers one so masked columns cannot be read
+ * through an expression or probed in a predicate.
+ */
+export type StatementGuard = (ctx: { conn: ConnRow; level: AccessLevel; stmt: Classified }) => Promise<string | null>;
+const statementGuards: StatementGuard[] = [];
+export function registerStatementGuard(g: StatementGuard): void {
+  statementGuards.push(g);
 }
 
 interface Running {
@@ -91,6 +102,14 @@ async function typeName(conn: ConnRow, client: pg.PoolClient, oid: number): Prom
 
 function lineOf(text: string, pos: number): number {
   return text.slice(0, Math.max(0, pos - 1)).split('\n').length;
+}
+
+/** Removes quoted values from a Postgres error message: "..." after a colon, (..)=(..) key details. */
+export function scrubErrorText(msg: string): string {
+  return msg
+    .replace(/\(([^()]*)\)=\(([^()]*)\)/g, '($1)=(…)')
+    .replace(/: "(?:[^"\\]|\\.)*"/g, ': "…"')
+    .slice(0, 500);
 }
 
 function blockedError(msg: string, pos?: number, sql?: string): HttpError {
@@ -124,6 +143,10 @@ export async function plan(opts: RunOptions): Promise<{ stmts: Classified[]; rea
   for (const s of stmts) {
     const pos = s.start + 1;
     if (s.blocked) throw blockedError(s.blocked, pos, sql);
+    for (const g of statementGuards) {
+      const why = await g({ conn, level, stmt: s });
+      if (why) throw blockedError(why, pos, sql);
+    }
     const writes = s.kind !== 'read' && s.kind !== 'session';
     if (!writes) continue;
     if (readOnly) {
@@ -269,7 +292,7 @@ export async function runSql(opts: RunOptions): Promise<QueryResult & { approval
               columns.push({ name: f.name, type: tn, family: typeFamily(tn) });
               rf.push({ name: f.name, tableID: f.tableID, columnID: f.columnID, type: tn });
             }
-            await applyResultFilters({ conn, level: opts.level, user, fields: rf, rows });
+            await applyResultFilters({ conn, level: opts.level, user, fields: rf, rows, stmt: s });
           }
           const hookDetail: Record<string, unknown> = {};
           for (const f of finishers) Object.assign(hookDetail, (await f(client).catch(() => null)) ?? {});
@@ -289,8 +312,12 @@ export async function runSql(opts: RunOptions): Promise<QueryResult & { approval
           });
           const posInStmt = e?.position ? Number(e.position) : undefined;
           const absolute = posInStmt ? s.start + posInStmt : s.start + 1;
-          throw new HttpError(400, e?.message ?? 'Query failed', {
-            code: e?.code, position: absolute, line: lineOf(opts.sql, absolute), detail: e?.detail, hint: e?.hint, statementIndex: i,
+          // With "redact literals" on, the response must not echo values either: Postgres quotes them in
+          // the message and DETAIL of constraint and cast errors.
+          const message = redact ? scrubErrorText(String(e?.message ?? 'Query failed')) : (e?.message ?? 'Query failed');
+          throw new HttpError(400, message, {
+            code: e?.code, position: absolute, line: lineOf(opts.sql, absolute), statementIndex: i,
+            ...(redact ? {} : { detail: e?.detail, hint: e?.hint }),
           });
         }
       }

@@ -11,6 +11,7 @@ import { randomToken, sha256, safeEqual } from './crypto.ts';
 import { audit } from './audit.ts';
 import { verifyUserTotp } from './mfa.ts';
 import { userOf, type AuthUser } from './authz.ts';
+import { assertNotThrottled, recordFailure, recordSuccess } from './throttle.ts';
 
 export const SESSION_COOKIE = 'comb_sid';
 const MIN_PASSWORD = 12;
@@ -63,16 +64,14 @@ async function ipAllowed(ip: string): Promise<boolean> {
   return bl.check(addr, net.isIPv6(addr) ? 'ipv6' : 'ipv4');
 }
 
+const PUBLIC_ORIGIN = new URL(config.COMB_PUBLIC_URL).origin;
+
 function sameOrigin(req: FastifyRequest): boolean {
   const origin = req.headers.origin;
   if (!origin) return true; // non-browser clients; CSRF token still applies to cookies
-  const allowed = new Set([new URL(config.COMB_PUBLIC_URL).origin]);
-  const host = req.headers.host;
-  if (host) {
-    allowed.add('http://' + host);
-    allowed.add('https://' + host);
-  }
-  return allowed.has(origin);
+  // Only the configured public URL. The Host header is chosen by the client (and by a DNS-rebinding
+  // page), so it must never widen the set of accepted origins.
+  return origin === PUBLIC_ORIGIN;
 }
 
 async function authenticate(req: FastifyRequest): Promise<{ user: AuthUser; mfaPending: boolean } | null> {
@@ -187,13 +186,19 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     const body = parse(z.object({ email: z.string().max(254), password: z.string().max(256) }), req.body);
     const policy = await getPolicy();
     const sso = await getSetting<{ enabled?: boolean }>('sso.config', {});
+    // Per-account limit on top of the per-IP one. Keyed on the submitted address whether or not it exists,
+    // so the answer does not reveal which accounts are real.
+    const throttleKey = 'login:' + body.email.trim().toLowerCase();
+    assertNotThrottled(throttleKey);
     const user = await one(`select id, email, password_hash, mfa_enabled, status, role from users where lower(email) = lower($1)`, [body.email]);
     dummyHash ??= await hashPassword(randomToken());
     const ok = await argonVerify(user?.password_hash ?? dummyHash, body.password).catch(() => false);
     if (!user || !ok || user.status !== 'active' || !user.password_hash) {
+      recordFailure(throttleKey);
       await audit({ actorLabel: body.email.slice(0, 254), kind: 'LOGIN', status: 'denied', ip: req.ip });
       throw new HttpError(401, 'Email or password is incorrect');
     }
+    recordSuccess(throttleKey);
     // With "SSO only", password login stays open to Owners so a broken IdP cannot lock the workspace.
     if (sso.enabled && policy.ssoOnly && user.role !== 'Owner') {
       throw new HttpError(403, 'This workspace requires single sign-on');
@@ -206,10 +211,14 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.post('/auth/mfa', { config: { mfaPending: true, ...loginLimit } }, async (req, reply) => {
     const u = userOf(req);
     const { code } = parse(z.object({ code: z.string().max(10) }), req.body);
-    if (!(await verifyUserTotp(u.id, code))) {
+    const throttleKey = 'mfa:' + u.id;
+    assertNotThrottled(throttleKey);
+    if (!(await verifyUserTotp(u.id, code, { once: true }))) {
+      recordFailure(throttleKey);
       await audit({ actorId: u.id, actorLabel: u.email, kind: 'MFA', status: 'denied', ip: req.ip });
       throw new HttpError(401, 'That code is not valid');
     }
+    recordSuccess(throttleKey);
     // Rotate the session on privilege change so a pre-MFA cookie can never become a full session.
     if (u.sessionId) await q('update sessions set revoked_at = now() where id_hash = $1', [u.sessionId]);
     const csrf = await createSession(req, reply, u.id);

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, setCsrf } from '../lib/api.ts';
+import { clearLocalState } from '../lib/store.ts';
 import { Button, TextInput, Label, ErrorBox } from '../ui/index.tsx';
 import { CombMark } from './App.tsx';
 
@@ -69,7 +70,7 @@ export function AuthScreen({ mode, sso, onDone }: { mode: 'setup' | 'login' | 'm
           <Field label="Code" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))} inputMode="numeric" autoComplete="one-time-code" autoFocus />
           {err ? <ErrorBox error={err} /> : null}
           <Button variant="primary" size="lg" disabled={busy || code.length !== 6}>Verify</Button>
-          <Button type="button" variant="ghost" onClick={async () => { await api.post('/auth/logout').catch(() => {}); location.reload(); }}>Use a different account</Button>
+          <Button type="button" variant="ghost" onClick={async () => { await api.post('/auth/logout').catch(() => {}); clearLocalState(); location.reload(); }}>Use a different account</Button>
         </form>
       </Frame>
     );

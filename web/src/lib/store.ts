@@ -216,3 +216,13 @@ export function toastError(e: unknown, title = 'Something went wrong'): void {
   const msg = e instanceof Error ? e.message : String(e);
   useApp.getState().toast(title, msg, 'error');
 }
+
+/** Removes the open tabs (and the SQL in them) kept in this browser. Called on sign-out; theme and layout stay. */
+export function clearLocalState(): void {
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('comb.tabs')) localStorage.removeItem(k);
+    }
+  } catch { /* storage unavailable */ }
+}

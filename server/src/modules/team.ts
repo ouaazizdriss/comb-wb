@@ -186,11 +186,13 @@ export default async function teamModule(app: FastifyInstance): Promise<void> {
     if (existing) {
       if (existing.status !== 'invited') throw conflict(existing.status === 'disabled' ? 'That person was removed. Re-enable them from the members list instead.' : 'That person is already a member');
       if (existing.role === 'Owner' && actor.role !== 'Owner') throw forbidden('Only an Owner can re-invite an Owner');
+      // Same rule as editing a member: an Admin cannot re-issue (and so take over) or demote an Admin's invite.
+      assertCanManage(actor, { ...existing, email: body.email, name: '', auth: 'password' }, body.role);
       await q('update users set role = $2, name = coalesce(nullif($3, \'\'), name) where id = $1', [existing.id, body.role, body.name ?? '']);
       userId = existing.id;
     } else {
-      const row = await one(`insert into users (email, name, role, status, auth) values ($1, $2, $3, 'invited', 'password') returning id`,
-        [body.email, body.name ?? body.email.split('@')[0], body.role]);
+      const row = await one(`insert into users (email, name, role, status, auth, created_by) values ($1, $2, $3, 'invited', 'password', $4) returning id`,
+        [body.email, body.name ?? body.email.split('@')[0], body.role, actor.id]);
       userId = row.id;
     }
     const inv = await newInvite(userId, actor.id);
@@ -204,6 +206,8 @@ export default async function teamModule(app: FastifyInstance): Promise<void> {
     const t = await loadTarget(id);
     if (t.status !== 'invited') throw badRequest('Only pending invites can be resent');
     if (t.role === 'Owner' && actor.role !== 'Owner') throw forbidden('Only an Owner can re-invite an Owner');
+    // A fresh link replaces the old one and is returned to the caller, so it is as strong as managing the member.
+    assertCanManage(actor, t);
     const inv = await newInvite(t.id, actor.id);
     await audit({ actorId: actor.id, actorLabel: actor.email, kind: 'INVITE', target: t.email, status: 'ok', ip: req.ip, detail: { action: 'resend', role: t.role } });
     return { userId: t.id, email: t.email, role: t.role, ...inv };
@@ -327,7 +331,7 @@ export default async function teamModule(app: FastifyInstance): Promise<void> {
     }), req.body);
     const email = 'tokens/' + body.name;
     if (await one('select 1 from users where lower(email) = $1', [email])) throw conflict('A service identity with that name already exists');
-    const row = await one(`insert into users (email, name, role, auth, status) values ($1, $2, 'Service', 'token', 'active') returning id`, [email, body.name]);
+    const row = await one(`insert into users (email, name, role, auth, status, created_by) values ($1, $2, 'Service', 'token', 'active', $3) returning id`, [email, body.name, actor.id]);
     const issued = await issueToken({ id: row.id, role: 'Service' }, body.name, [...new Set(body.scopes)], body.expiresDays).catch(async (e) => {
       await q(`update users set status = 'disabled' where id = $1`, [row.id]);
       throw e;

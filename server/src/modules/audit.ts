@@ -98,9 +98,14 @@ export function toCsv(header: string[], rows: unknown[][]): string {
 }
 
 let verifyCache: { at: number; value: Awaited<ReturnType<typeof verifyChain>> } | null = null;
+let verifying: ReturnType<typeof verifyChain> | null = null;
 async function verifyCached() {
-  if (!verifyCache || Date.now() - verifyCache.at > 15_000) verifyCache = { at: Date.now(), value: await verifyChain() };
-  return verifyCache.value;
+  if (verifyCache && Date.now() - verifyCache.at <= 15_000) return verifyCache.value;
+  // One scan at a time: verification reads the whole trail, so concurrent callers share the same run.
+  verifying ??= verifyChain().finally(() => { verifying = null; });
+  const value = await verifying;
+  verifyCache = { at: Date.now(), value };
+  return value;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
