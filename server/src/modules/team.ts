@@ -332,7 +332,7 @@ export default async function teamModule(app: FastifyInstance): Promise<void> {
     const email = 'tokens/' + body.name;
     if (await one('select 1 from users where lower(email) = $1', [email])) throw conflict('A service identity with that name already exists');
     const row = await one(`insert into users (email, name, role, auth, status, created_by) values ($1, $2, 'Service', 'token', 'active', $3) returning id`, [email, body.name, actor.id]);
-    const issued = await issueToken({ id: row.id, role: 'Service' }, body.name, [...new Set(body.scopes)], body.expiresDays).catch(async (e) => {
+    const issued = await issueToken({ id: row.id, role: 'Service' }, body.name, [...new Set(body.scopes)], body.expiresDays, actor.id).catch(async (e) => {
       await q(`update users set status = 'disabled' where id = $1`, [row.id]);
       throw e;
     });

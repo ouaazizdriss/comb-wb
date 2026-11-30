@@ -100,7 +100,17 @@ check('whole-row reference is masked', a.rows?.length > 0 && a.rows.every((row) 
 a = await q(analyst, 'select row_to_json(u) from users u limit 2');
 check('row_to_json of a masked table is masked', a.rows?.length > 0 && a.rows.every((row) => row[0] === '***'), a);
 a = await q(analyst, 'select upper(x) from (select email as x from users) s limit 2');
-check('alias laundering through a subquery is masked', a.rows?.length > 0 && a.rows.every((row) => row[0] === '***'), a);
+check('a masked column renamed in a subquery is refused', refused(a), a);
+a = await q(analyst, "select count(*) from (select email as x from users) s where x like 'a%'");
+check('a filter on a renamed masked column is refused', refused(a), a);
+a = await q(analyst, "with t(a, b) as (select id, email from users) select count(*) from t where b like 'a%'");
+check('a CTE column list over a masked table is refused', refused(a), a);
+a = await q(analyst, "select email from users intersect select 'nobody@example.com'");
+check('a set operation on a masked column is refused', refused(a), a);
+a = await q(analyst, 'select email, count(*) from users group by 1');
+check('GROUP BY position of a masked column is refused', refused(a), a);
+a = await q(analyst, 'select email from (select email from users) s limit 2');
+check('a masked column that keeps its name through a subquery is masked', a.rows?.length > 0 && a.rows.every((row) => row[0].includes('***')), a);
 a = await q(analyst, 'select count(*) from users');
 check('count(*) on a masked table still works', Number(a.rows?.[0]?.[0]) > 0, a);
 a = await q(analyst, 'select id, email from users order by id limit 2');

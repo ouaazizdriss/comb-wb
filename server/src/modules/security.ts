@@ -43,7 +43,7 @@ export interface IssuedToken {
 }
 
 /** Creates an API token. The plaintext is returned once; only its sha256 and a 9-char prefix are stored. */
-export async function issueToken(owner: { id: string; role: WorkspaceRole }, name: string, scopes: TokenScope[], expiresDays: number | null): Promise<IssuedToken> {
+export async function issueToken(owner: { id: string; role: WorkspaceRole }, name: string, scopes: TokenScope[], expiresDays: number | null, mintedBy: string = owner.id): Promise<IssuedToken> {
   const allowed = maxScopes(owner.role);
   const bad = scopes.filter((s) => !allowed.includes(s));
   if (bad.length) throw forbidden(`A ${owner.role} cannot hold the ${bad.join(', ')} scope${bad.length > 1 ? 's' : ''}`);
@@ -51,8 +51,8 @@ export async function issueToken(owner: { id: string; role: WorkspaceRole }, nam
   const prefix = token.slice(0, 9);
   const expires = expiresDays ? new Date(Date.now() + expiresDays * 86400_000) : null;
   const row = await one(
-    `insert into api_tokens (user_id, name, prefix, hash, scopes, expires_at) values ($1,$2,$3,$4,$5,$6) returning id`,
-    [owner.id, name, prefix, sha256(token), scopes, expires],
+    `insert into api_tokens (user_id, name, prefix, hash, scopes, expires_at, minted_by) values ($1,$2,$3,$4,$5,$6,$7) returning id`,
+    [owner.id, name, prefix, sha256(token), scopes, expires, mintedBy],
   );
   return { id: row.id, token, prefix, name, scopes, expiresAt: expires ? expires.toISOString() : null };
 }
@@ -261,7 +261,7 @@ export default async function securityModule(app: FastifyInstance): Promise<void
     const scopes = [...new Set(body.scopes)];
     let issued: IssuedToken;
     try {
-      issued = await issueToken(owner, body.name, scopes, body.expiresDays);
+      issued = await issueToken(owner, body.name, scopes, body.expiresDays, actor.id);
     } catch (e) {
       await audit({ actorId: actor.id, actorLabel: actor.email, kind: 'TOKEN', target: owner.email, status: 'denied', ip: req.ip, detail: { action: 'create', name: body.name, scopes } });
       throw e;

@@ -19,4 +19,9 @@ describe('per-account attempt throttle', () => {
     recordFailure('mfa:1');
     expect(() => assertNotThrottled('mfa:1')).not.toThrow();
   });
+  it('a flood of other names does not release a held account', () => {
+    for (let i = 0; i < 6; i++) recordFailure('login:victim@x.test');
+    for (let i = 0; i < 100_050; i++) recordFailure('login:n' + i + '@x.test');
+    expect(() => assertNotThrottled('login:victim@x.test')).toThrow(/Too many failed attempts/);
+  });
 });

@@ -11,19 +11,22 @@ const FREE = 5;
 const BASE_MS = 30_000;
 const MAX_MS = 15 * 60_000;
 const FORGET_MS = 60 * 60_000;
-const MAX_KEYS = 20_000;
+const MAX_KEYS = 100_000;
 
 interface Entry { fails: number; until: number; last: number }
 const entries = new Map<string, Entry>();
 
-function prune(now: number): void {
-  if (entries.size < MAX_KEYS) return;
+/** Makes room for one more key. Returns false when every tracked account is in an active hold. */
+function prune(now: number): boolean {
+  if (entries.size < MAX_KEYS) return true;
   for (const [k, e] of entries) if (now - e.last > FORGET_MS && e.until < now) entries.delete(k);
-  // Still full (a flood of distinct names): drop the oldest so memory stays bounded.
-  for (const k of entries.keys()) {
+  // Still full (a flood of distinct names): drop the oldest that are not being held. An active hold is
+  // never dropped, or flooding the table with made-up names would release the account under attack.
+  for (const [k, e] of entries) {
     if (entries.size < MAX_KEYS) break;
-    entries.delete(k);
+    if (e.until <= now) entries.delete(k);
   }
+  return entries.size < MAX_KEYS;
 }
 
 /** Throws 429 while the account is held. Call before checking the secret. */
@@ -38,8 +41,9 @@ export function assertNotThrottled(key: string): void {
 
 export function recordFailure(key: string): void {
   const now = Date.now();
-  prune(now);
   const prev = entries.get(key);
+  // With the table full of active holds a new name is not tracked; names already tracked still are.
+  if (!prev && !prune(now)) return;
   const fails = prev && now - prev.last < FORGET_MS ? prev.fails + 1 : 1;
   const over = fails - FREE;
   const until = over >= 0 ? now + Math.min(MAX_MS, BASE_MS * 2 ** Math.min(over, 10)) : 0;

@@ -282,10 +282,13 @@ export default async function approvalsModule(app: FastifyInstance): Promise<voi
     const { user, a, conn, approver, level } = await loadVisible(req, id);
     if (a.author_id === user.id) throw forbidden(`You authored ap-${id}; someone else has to approve it.`);
     if (!approver) throw forbidden('Only an Admin, Owner or connection admin can approve');
-    // Whoever created a service identity was handed its token, so a request it authored is in effect theirs.
-    const author = await one('select role, created_by from users where id = $1', [a.author_id]);
-    if (author?.role === 'Service' && author.created_by === user.id) {
-      throw forbidden(`ap-${id} was submitted by a service identity you created; someone else has to approve it.`);
+    // Whoever created a service identity, or made a token for it, holds a credential for it, so a request
+    // it authored may be theirs. Revoked tokens count too: the request could have been sent before.
+    const author = await one(
+      `select u.role, u.created_by, exists(select 1 from api_tokens t where t.user_id = u.id and t.minted_by = $2) as minted
+         from users u where u.id = $1`, [a.author_id, user.id]);
+    if (author?.role === 'Service' && (author.created_by === user.id || author.minted)) {
+      throw forbidden(`ap-${id} was submitted by a service identity you created or made a token for; someone else has to approve it.`);
     }
     if (a.state !== 'pending') throw conflict(`ap-${id} is already ${a.state}`);
     const execLevel = executorLevel(level);

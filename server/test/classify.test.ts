@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll } from 'vitest';
-import { classify, initClassifier, redactLiterals, SqlSyntaxError } from '../src/targets/classify.ts';
+import { classify, initClassifier, redactLiterals, SqlSyntaxError, BLIND_REF } from '../src/targets/classify.ts';
 
 beforeAll(() => initClassifier());
 const one = (sql: string) => classify(sql)[0];
@@ -94,6 +94,28 @@ describe('column use (masking guard input)', () => {
     expect(one('select 1 from users u join t on t.email = u.email').exprColumns).toContain('email');
     expect(one('select x from (select lower(email) as x from users) s').exprColumns).toContain('email');
     expect(one('with c as (select email from users) select upper(email) from c').exprColumns).toContain('email');
+  });
+  it('a column renamed below the top level is an expression use', () => {
+    expect(one("select 1 from (select email as e from users) s where e like 'a%'").exprColumns).toContain('email');
+    expect(one("with t as (select email as e from users) select count(*) from t where e like 'a%'").exprColumns).toContain('email');
+    expect(one('select email from (select email from users) s').exprColumns).toEqual([]);
+  });
+  it('a top-level alias stands for its column', () => {
+    expect(one('select email as e from users order by e').exprColumns).toContain('email');
+    expect(one('select email as e from users').exprColumns).toEqual([]);
+  });
+  it('set operation arms compare values', () => {
+    expect(one("select email from users intersect select 'a@b.c'").exprColumns).toContain('email');
+  });
+  it('positional references are counted or flagged', () => {
+    expect(one('select id, email from users order by 2').exprColumns).toContain('email');
+    expect(one('select email, count(*) from users group by 1').exprColumns).toContain('email');
+    expect(one('select id, email from users order by 1').exprColumns).toEqual(['id']);
+    expect(one('select * from users order by 3').exprColumns).toContain(BLIND_REF);
+    expect(one("select 1 from users as u(a, b) where b like 'a%'").exprColumns).toContain(BLIND_REF);
+    expect(one("with c(a, b) as (select id, email from users) select 1 from c where b like 'a%'").exprColumns).toContain(BLIND_REF);
+    expect(one('select 1 from users natural join probe').exprColumns).toContain(BLIND_REF);
+    expect(one('select 1 from users join probe using (email)').exprColumns).toContain('email');
   });
   it('quoted mixed-case names are compared lower-case', () => {
     expect(one('select lower("Email") from users').exprColumns).toContain('email');

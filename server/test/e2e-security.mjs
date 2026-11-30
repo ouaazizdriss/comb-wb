@@ -35,12 +35,12 @@ const conns = (await owner.api('GET', '/connections')).body;
 const conn = conns.find((c) => c.name === 'shop_demo') ?? conns[0];
 const id = conn.id;
 
-async function member(role) {
-  const email = `${role.toLowerCase()}.${run}@acme.test`;
+async function member(role, tag = '') {
+  const email = `${role.toLowerCase()}${tag}.${run}@acme.test`;
   const inv = await owner.api('POST', '/team/invite', { email, role });
   const c = client();
   const acc = await c.api('POST', '/team/accept', { token: tokenOf(inv.body.link), name: role + ' Test', password: PW });
-  check(`${role} joins`, acc.status === 200, acc.body);
+  check(`${role}${tag} joins`, acc.status === 200, acc.body);
   return Object.assign(c, { email, userId: inv.body.userId });
 }
 const admin = await member('Admin');
@@ -106,6 +106,12 @@ try {
   check('its write becomes an approval request', r.status === 200 && !!ap, r.body);
   r = await admin.api('POST', `/approvals/${ap}/approve`, {});
   check('the admin who created the identity cannot approve it', r.status === 403 && /service identity you created/.test(r.body?.error ?? ''), r.body);
+  // A second admin who makes a token for that identity holds a credential for it too.
+  const admin2 = await member('Admin', 'b');
+  r = await admin2.api('POST', '/security/tokens', { name: 'second_' + run, scopes: ['read', 'write'], expiresDays: 30, user: svcId });
+  check('another admin makes a token for the identity', r.status === 200 && !!r.body.token, r.body);
+  r = await admin2.api('POST', `/approvals/${ap}/approve`, {});
+  check('and then cannot approve its requests either', r.status === 403 && /made a token for/.test(r.body?.error ?? ''), r.body);
   r = await owner.api('POST', `/approvals/${ap}/approve`, {});
   check('someone else can', r.status === 200, r.body);
 } finally {

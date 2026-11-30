@@ -9,6 +9,7 @@ import type { AccessLevel } from '@comb/shared';
 import { requireConn, requireRole, hasRole, levelAtLeast, type ConnRow, type AuthUser } from '../security/authz.ts';
 import { withTarget, escapeIdent } from '../targets/pool.ts';
 import { registerResultFilter, registerStatementGuard, type ResultField } from '../targets/exec.ts';
+import { BLIND_REF } from '../targets/classify.ts';
 import { notify } from '../core/events.ts';
 import { registerWorker } from '../core/jobs.ts';
 
@@ -32,6 +33,9 @@ import { registerWorker } from '../core/jobs.ts';
  *      expression references no column at all (count(*), now(), literals). That covers whole-row
  *      references such as `u::text` or `row_to_json(u)`.
  *   3. Unattributed columns named like a masked column are masked everywhere (CTEs, functions).
+ * A column counts as a direct reference only where it keeps its name: renamed inside a subquery or
+ * CTE, placed in an arm of UNION / INTERSECT / EXCEPT, or reached by position, it is treated as an
+ * expression use and refused.
  * Still out of reach: a function that returns masked data under another name, and row-presence
  * oracles built on a whole-row predicate. Masking is a read-path control; someone who can write to
  * a table and create objects can copy a column elsewhere.
@@ -174,6 +178,9 @@ registerStatementGuard(async ({ conn, level, stmt }) => {
   if (levelAtLeast(level, 'admin') || !stmt.exprColumns.length) return null;
   const map = await loadMaskMap(conn);
   if (!map.byName.size || !touchesMasked(map, stmt.targets)) return null;
+  if (stmt.exprColumns.includes(BLIND_REF)) {
+    return `This statement reads a table with masked columns and refers to columns by position (a column list on an alias, a NATURAL join, or ORDER BY / GROUP BY a number with *). Name the columns instead, or ask someone with admin access on ${conn.name}.`;
+  }
   const hit = stmt.exprColumns.find((n) => map.byName.has(n));
   if (!hit) return null;
   return `"${hit}" is a masked column: it can be selected as it is, but not used in an expression, filter, join or sort. Ask someone with admin access on ${conn.name}.`;

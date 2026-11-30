@@ -119,6 +119,9 @@ function rangeVars(node: unknown): string[] {
   return [...new Set(out)];
 }
 
+/** Marker in exprColumns: the statement refers to columns in a way that cannot be resolved by name. */
+export const BLIND_REF = '*';
+
 function columnName(ref: any): string | null {
   const f = ref?.fields;
   if (!Array.isArray(f) || !f.length) return null;
@@ -129,25 +132,64 @@ function columnName(ref: any): string | null {
 /** See Classified.exprColumns / outputSafe. */
 function columnUse(type: string, node: any, kind: string): { exprColumns: string[]; outputSafe: boolean[] | null } {
   const plain = new WeakSet<object>();
-  const mark = (list: unknown) => {
-    if (!Array.isArray(list)) return;
-    for (const t of list) {
-      const ref = t?.ResTarget?.val?.ColumnRef;
-      if (ref && typeof ref === 'object') plain.add(ref);
-    }
-  };
-  const read = kind === 'read';
-  walk({ [type]: node }, (k, v) => {
-    if (k === 'returningList' || (read && k === 'targetList')) mark(v);
-    // PostgreSQL 18 parse trees wrap RETURNING in a clause node.
-    if (k === 'returningClause') mark(v?.exprs);
-  });
   const names = new Set<string>();
+  // Output aliases of the outermost select: a later reference to the alias is a reference to the column.
+  const aliases = new Map<string, string>();
+  const top = type === 'ExplainStmt' ? node?.query?.SelectStmt : type === 'SelectStmt' ? node : null;
+  const isSetOp = (sel: any) => !!sel?.op && sel.op !== 'SETOP_NONE';
+  const refOf = (t: any) => (t?.ResTarget?.val?.ColumnRef && typeof t.ResTarget.val.ColumnRef === 'object' ? t.ResTarget.val.ColumnRef : null);
+  const markSelect = (sel: any) => {
+    // The arms of UNION / INTERSECT / EXCEPT compare values, so nothing in them is a plain output.
+    if (!sel || typeof sel !== 'object' || isSetOp(sel) || !Array.isArray(sel.targetList)) return;
+    const hasStar = sel.targetList.some((t: any) => { let star = false; walk(t, (k) => { if (k === 'A_Star') star = true; }); return star; });
+    for (const t of sel.targetList) {
+      const ref = refOf(t);
+      if (!ref) continue;
+      const col = columnName(ref);
+      const alias = typeof t.ResTarget.name === 'string' ? t.ResTarget.name.toLowerCase() : null;
+      if (alias && col && alias !== col) {
+        // Renamed below the top level, the column could be used under its new name unnoticed.
+        if (sel !== top) continue;
+        aliases.set(alias, col);
+      }
+      plain.add(ref);
+    }
+    // ORDER BY 2 / GROUP BY 2 use an output column without naming it.
+    const ordinal = (n: any) => {
+      const i = n?.A_Const?.ival?.ival;
+      if (typeof i !== 'number') return;
+      const ref = hasStar ? null : refOf(sel.targetList[i - 1]);
+      const col = ref ? columnName(ref) : null;
+      names.add(col ?? (hasStar ? BLIND_REF : ''));
+    };
+    for (const s of sel.sortClause ?? []) ordinal(s?.SortBy?.node);
+    for (const g of sel.groupClause ?? []) ordinal(g);
+  };
+  const markReturning = (list: unknown) => {
+    if (!Array.isArray(list)) return;
+    for (const t of list) { const ref = refOf(t); if (ref) plain.add(ref); }
+  };
+  if (kind === 'read') {
+    if (top) markSelect(top);
+    walk({ [type]: node }, (k, v) => { if (k === 'SelectStmt') markSelect(v); });
+  }
   walk({ [type]: node }, (k, v) => {
+    if (k === 'returningList') markReturning(v);
+    // PostgreSQL 18 parse trees wrap RETURNING in a clause node.
+    if (k === 'returningClause') markReturning(v?.exprs);
+  });
+  walk({ [type]: node }, (k, v) => {
+    // Column lists rename columns by position (`users as u(a, b)`, `with c(a, b) as ...`), and NATURAL
+    // joins compare columns that are never named: neither can be checked by name.
+    if ((k === 'colnames' || k === 'aliascolnames') && Array.isArray(v) && v.length) names.add(BLIND_REF);
+    if (k === 'isNatural' && v) names.add(BLIND_REF);
+    if (k === 'usingClause' && Array.isArray(v)) for (const u of v) if (typeof u?.String?.sval === 'string') names.add(u.String.sval.toLowerCase());
     if (k !== 'ColumnRef' || !v || typeof v !== 'object' || plain.has(v)) return;
     const n = columnName(v);
-    if (n) names.add(n);
+    if (n) names.add(aliases.get(n) ?? n);
+    if (n && aliases.has(n)) names.add(n);
   });
+  names.delete('');
   let outputSafe: boolean[] | null = null;
   if (type === 'SelectStmt' && Array.isArray(node?.targetList) && (!node.op || node.op === 'SETOP_NONE')) {
     outputSafe = [];
