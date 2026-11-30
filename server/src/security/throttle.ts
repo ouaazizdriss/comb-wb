@@ -15,6 +15,7 @@ const MAX_KEYS = 100_000;
 
 interface Entry { fails: number; until: number; last: number }
 const entries = new Map<string, Entry>();
+let saturatedUntil = 0;
 
 /** Makes room for one more key. Returns false when every tracked account is in an active hold. */
 function prune(now: number): boolean {
@@ -33,8 +34,9 @@ function prune(now: number): boolean {
 export function assertNotThrottled(key: string): void {
   const e = entries.get(key);
   const now = Date.now();
-  if (e && e.until > now) {
-    const secs = Math.ceil((e.until - now) / 1000);
+  const until = e ? e.until : saturatedUntil;
+  if (until > now) {
+    const secs = Math.ceil((until - now) / 1000);
     throw new HttpError(429, `Too many failed attempts. Try again in ${secs} seconds.`, { retryAfter: secs });
   }
 }
@@ -42,8 +44,9 @@ export function assertNotThrottled(key: string): void {
 export function recordFailure(key: string): void {
   const now = Date.now();
   const prev = entries.get(key);
-  // With the table full of active holds a new name is not tracked; names already tracked still are.
-  if (!prev && !prune(now)) return;
+  // The table is full of active holds, which takes an attack on a very large scale. A new name cannot be
+  // tracked, so rather than let it be guessed without limit, untracked accounts are held for a short while.
+  if (!prev && !prune(now)) { saturatedUntil = now + BASE_MS; return; }
   const fails = prev && now - prev.last < FORGET_MS ? prev.fails + 1 : 1;
   const over = fails - FREE;
   const until = over >= 0 ? now + Math.min(MAX_MS, BASE_MS * 2 ** Math.min(over, 10)) : 0;
@@ -57,4 +60,5 @@ export function recordSuccess(key: string): void {
 /** Test hook. */
 export function resetThrottle(): void {
   entries.clear();
+  saturatedUntil = 0;
 }

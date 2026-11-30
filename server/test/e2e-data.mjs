@@ -109,6 +109,10 @@ a = await q(analyst, "select email from users intersect select 'nobody@example.c
 check('a set operation on a masked column is refused', refused(a), a);
 a = await q(analyst, 'select email, count(*) from users group by 1');
 check('GROUP BY position of a masked column is refused', refused(a), a);
+a = await q(analyst, "select id from users where 'nobody@example.com' in (select email from users)");
+check('a masked column probed through IN (select ...) is refused', refused(a), a);
+a = await q(analyst, "with c as (select email from users) select 1 where 'nobody@example.com' in (select * from c)");
+check('IN (select * ...) over a masked table is refused', refused(a), a);
 a = await q(analyst, 'select email from (select email from users) s limit 2');
 check('a masked column that keeps its name through a subquery is masked', a.rows?.length > 0 && a.rows.every((row) => row[0].includes('***')), a);
 a = await q(analyst, 'select count(*) from users');

@@ -169,9 +169,25 @@ function columnUse(type: string, node: any, kind: string): { exprColumns: string
     if (!Array.isArray(list)) return;
     for (const t of list) { const ref = refOf(t); if (ref) plain.add(ref); }
   };
+  // A select inside a sub-link (IN, ANY, a scalar or row comparison) feeds its output to a comparison,
+  // so nothing in it is a plain output. EXISTS ignores the output, but its predicates are named anyway.
+  const compared = new WeakSet<object>();
+  walk({ [type]: node }, (k, v) => {
+    if (k !== 'SubLink' || !v || typeof v !== 'object') return;
+    walk(v, (k2, v2) => {
+      if ((k2 === 'SelectStmt' || k2 === 'larg' || k2 === 'rarg') && v2 && typeof v2 === 'object') compared.add(v2);
+      // `in (select * from ...)` compares columns that are never named.
+      if (k2 === 'A_Star' && v.subLinkType !== 'EXISTS_SUBLINK') names.add(BLIND_REF);
+    });
+  });
+  walk({ [type]: node }, (k, v) => {
+    // The same goes for `select * from a intersect select ...`.
+    if ((k === 'SelectStmt' || k === 'larg' || k === 'rarg') && isSetOp(v)) walk(v, (k2) => { if (k2 === 'A_Star') names.add(BLIND_REF); });
+  });
+  if (type === 'SelectStmt' && isSetOp(node)) walk(node, (k2) => { if (k2 === 'A_Star') names.add(BLIND_REF); });
   if (kind === 'read') {
     if (top) markSelect(top);
-    walk({ [type]: node }, (k, v) => { if (k === 'SelectStmt') markSelect(v); });
+    walk({ [type]: node }, (k, v) => { if (k === 'SelectStmt' && v && !compared.has(v)) markSelect(v); });
   }
   walk({ [type]: node }, (k, v) => {
     if (k === 'returningList') markReturning(v);

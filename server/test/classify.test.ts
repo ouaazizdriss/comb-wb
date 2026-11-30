@@ -117,6 +117,14 @@ describe('column use (masking guard input)', () => {
     expect(one('select 1 from users natural join probe').exprColumns).toContain(BLIND_REF);
     expect(one('select 1 from users join probe using (email)').exprColumns).toContain('email');
   });
+  it('a select inside a sub-link is compared, not output', () => {
+    expect(one("select id from users where 'a@b.c' in (select email from users)").exprColumns).toContain('email');
+    expect(one("select 1 where (select email from users where id = 1) like 'a%'").exprColumns).toContain('email');
+    expect(one("select 1 where 'a@b.c' in (select x.email from (select email from users) x)").exprColumns).toContain('email');
+    expect(one("with c as (select email from users) select 1 where 'a@b.c' in (select * from c)").exprColumns).toContain(BLIND_REF);
+    expect(one('select id from orders o where exists (select * from users u where u.id = o.user_id)').exprColumns).not.toContain(BLIND_REF);
+    expect(one("with c as (select email from users) select * from c intersect select 'a@b.c'").exprColumns).toContain(BLIND_REF);
+  });
   it('quoted mixed-case names are compared lower-case', () => {
     expect(one('select lower("Email") from users').exprColumns).toContain('email');
   });

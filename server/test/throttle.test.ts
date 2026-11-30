@@ -24,4 +24,10 @@ describe('per-account attempt throttle', () => {
     for (let i = 0; i < 100_050; i++) recordFailure('login:n' + i + '@x.test');
     expect(() => assertNotThrottled('login:victim@x.test')).toThrow(/Too many failed attempts/);
   });
+  it('holds untracked accounts while the table is full of active holds', () => {
+    for (let i = 0; i < 100_000; i++) for (let j = 0; j < 5; j++) recordFailure('login:n' + i + '@x.test');
+    expect(() => assertNotThrottled('login:new@x.test')).not.toThrow();
+    recordFailure('login:new@x.test');
+    expect(() => assertNotThrottled('login:new@x.test')).toThrow(/Too many failed attempts/);
+  });
 });
