@@ -194,7 +194,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     dummyHash ??= await hashPassword(randomToken());
     const ok = await argonVerify(user?.password_hash ?? dummyHash, body.password).catch(() => false);
     if (!user || !ok || user.status !== 'active' || !user.password_hash) {
-      recordFailure(throttleKey);
+      recordFailure(throttleKey, !!user);
       await audit({ actorLabel: body.email.slice(0, 254), kind: 'LOGIN', status: 'denied', ip: req.ip });
       throw new HttpError(401, 'Email or password is incorrect');
     }
